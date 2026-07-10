@@ -1,10 +1,12 @@
 import logging
+from collections.abc import Sequence
 from typing import Any, TypeVar
 from uuid import UUID
 
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.interfaces import ORMOption
 
 from media_manager.exceptions import ConflictError, NotFoundError
 
@@ -25,17 +27,49 @@ class BaseRepository[T, S]:
         self.model = model
         self.schema = schema
 
+    def schema_load_options(self) -> Sequence[ORMOption]:
+        """
+        Loader options for any fetch whose result is validated into ``self.schema``.
+
+        Validating an ORM object into a schema that declares relationship fields
+        reads those relationships. An AsyncSession cannot service the resulting
+        implicit lazy load and raises MissingGreenlet, so subclasses whose schema
+        has relationship fields must eagerly load them here.
+        """
+        return ()
+
+    async def _get_for_schema(
+        self, model_class: type[T], entity_id: EntityId
+    ) -> T | None:
+        """
+        Fetch an entity ready to be validated into ``self.schema``.
+
+        ``populate_existing`` forces the loader options to be applied even when the
+        entity is already in the session's identity map, where a plain ``get()``
+        would hand back the cached instance with its relationships still unloaded.
+        """
+        return await self.db.get(
+            model_class,
+            entity_id,
+            options=list(self.schema_load_options()),
+            populate_existing=True,
+        )
+
     async def get_by_id(self, entity_id: EntityId) -> S:
-        result = await self.db.get(self.model, entity_id)
+        result = await self._get_for_schema(self.model, entity_id)
         if not result:
             msg = f"{self.model.__name__} with id {entity_id} not found."
             raise NotFoundError(msg)
         return self.schema.model_validate(result)
 
     async def get_by_external_id(self, external_id: int, metadata_provider: str) -> S:
-        stmt = select(self.model).where(
-            self.model.external_id == external_id,
-            self.model.metadata_provider == metadata_provider,
+        stmt = (
+            select(self.model)
+            .where(
+                self.model.external_id == external_id,
+                self.model.metadata_provider == metadata_provider,
+            )
+            .options(*self.schema_load_options())
         )
         result = (await self.db.execute(stmt)).scalar_one_or_none()
         if not result:
@@ -44,7 +78,7 @@ class BaseRepository[T, S]:
         return self.schema.model_validate(result)
 
     async def get_all(self) -> list[S]:
-        stmt = select(self.model)
+        stmt = select(self.model).options(*self.schema_load_options())
         results = (await self.db.execute(stmt)).scalars().unique().all()
         return [self.schema.model_validate(r) for r in results]
 
@@ -77,7 +111,9 @@ class BaseRepository[T, S]:
             exclude = set()
 
         db_obj = (
-            await self.db.get(model_class, media_schema.id) if media_schema.id else None
+            await self._get_for_schema(model_class, media_schema.id)
+            if media_schema.id
+            else None
         )
 
         if db_obj:
@@ -91,7 +127,6 @@ class BaseRepository[T, S]:
 
         try:
             await self.db.commit()
-            await self.db.refresh(db_obj)
         except IntegrityError as e:
             await self.db.rollback()
             msg = f"Integrity error while saving {model_class.__name__}: {e.orig}"
@@ -100,8 +135,12 @@ class BaseRepository[T, S]:
             await self.db.rollback()
             log.exception(f"Database error while saving {model_class.__name__}")
             raise
-        else:
-            return self.schema.model_validate(db_obj)
+
+        # Reload rather than refresh(): refresh() would expire the relationships
+        # that self.schema needs without re-applying the eager loader options.
+        return self.schema.model_validate(
+            await self._get_for_schema(model_class, db_obj.id)
+        )
 
     async def update_media_attributes_base(
         self,
@@ -112,7 +151,7 @@ class BaseRepository[T, S]:
         """
         Generic update method for media attributes.
         """
-        db_obj = await self.db.get(model_class, media_id)
+        db_obj = await self._get_for_schema(model_class, media_id)
         if not db_obj:
             msg = f"{model_class.__name__} with id {media_id} not found."
             raise NotFoundError(msg)
@@ -130,10 +169,13 @@ class BaseRepository[T, S]:
         if updated:
             try:
                 await self.db.commit()
-                await self.db.refresh(db_obj)
             except SQLAlchemyError:
                 await self.db.rollback()
                 raise
+            # Reload rather than refresh(): refresh() would expire the
+            # relationships that self.schema needs without re-applying the
+            # eager loader options.
+            db_obj = await self._get_for_schema(model_class, media_id)
 
         return self.schema.model_validate(db_obj)
 

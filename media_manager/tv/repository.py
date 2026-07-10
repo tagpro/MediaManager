@@ -1,7 +1,10 @@
+from collections.abc import Sequence
+
 from sqlalchemy import distinct, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, selectinload
+from sqlalchemy.orm.interfaces import ORMOption
 
 from media_manager.common.repository import BaseRepository, EntityId
 from media_manager.exceptions import ConflictError, NotFoundError
@@ -35,6 +38,11 @@ class TvRepository(BaseRepository[Show, ShowSchema]):
 
     def __init__(self, db: AsyncSession) -> None:
         super().__init__(db, Show, ShowSchema)
+
+    def schema_load_options(self) -> Sequence[ORMOption]:
+        # ShowSchema requires `seasons` (and each Season its `episodes`), which
+        # an AsyncSession cannot lazy-load during schema validation.
+        return (_load_show_tree(),)
 
     async def get_show_by_id(self, show_id: ShowId) -> ShowSchema:
         try:
@@ -109,12 +117,9 @@ class TvRepository(BaseRepository[Show, ShowSchema]):
         db_show = await self.db.get(Show, show.id) if show.id else None
 
         if db_show:  # Use base for update
-            await self.save_media_base(
+            return await self.save_media_base(
                 media_schema=show, model_class=Show, exclude={"seasons", "episodes"}
             )
-            # save_media_base returns a non-eager-loaded schema; reload with
-            # selectinload so ShowSchema.seasons/episodes don't lazy-load.
-            return await self.get_show_by_id(db_show.id)
 
         # Custom insertion for nested seasons/episodes
         db_show = Show(
@@ -394,7 +399,7 @@ class TvRepository(BaseRepository[Show, ShowSchema]):
         continuous_download: bool | None = None,
         imdb_id: str | None = None,
     ) -> ShowSchema:
-        await self.update_media_attributes_base(
+        return await self.update_media_attributes_base(
             media_id=show_id,
             model_class=Show,
             name=name,
@@ -404,9 +409,6 @@ class TvRepository(BaseRepository[Show, ShowSchema]):
             continuous_download=continuous_download,
             imdb_id=imdb_id,
         )
-        # Reload with seasons/episodes eagerly; the base returns a schema built
-        # from a non-eager db.get() which can't lazy-load under AsyncSession.
-        return await self.get_show_by_id(show_id)
 
     async def update_season_attributes(
         self, season_id: SeasonId, name: str | None = None, overview: str | None = None

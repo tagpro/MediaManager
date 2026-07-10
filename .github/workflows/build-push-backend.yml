@@ -42,6 +42,20 @@ jobs:
         with:
           src: "./media_manager"
 
+  test-backend:
+    name: Test Python Code
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8
+        with:
+          enable-cache: true
+      - name: Install test dependencies
+        run: uv sync --locked --group test
+      - name: Run tests
+        run: uv run --no-sync pytest
+
   lint-frontend:
     name: Lint Frontend
     runs-on: ubuntu-latest
@@ -61,7 +75,7 @@ jobs:
         working-directory: ./web
 
   build-and-push:
-    needs: [lint-frontend, lint-backend]
+    needs: [lint-frontend, lint-backend, test-backend]
     strategy:
       fail-fast: false
       matrix:
@@ -76,6 +90,9 @@ jobs:
       packages:  write
     env:
       QUAY_ORG: ${{ secrets.QUAY_ORG || github.repository_owner }}
+      # Quay is only targeted when its credentials are configured, so that forks
+      # without those secrets can still build and push to GHCR.
+      QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -83,6 +100,20 @@ jobs:
       - name: Set repository name to lowercase
         id: repo_name
         run: echo "name=$(echo '${{ github.event.repository.name }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_OUTPUT
+
+      - name: Determine target registries
+        id: registries
+        run: |
+          set -euo pipefail
+          IMAGES="ghcr.io/${{ github.repository_owner }}/${{ steps.repo_name.outputs.name }}/mediamanager"
+          if [[ -n "${QUAY_USERNAME}" ]]; then
+            IMAGES="${IMAGES}"$'\n'"quay.io/${QUAY_ORG}/mediamanager"
+          fi
+          {
+            echo 'images<<EOF'
+            echo "${IMAGES}"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -99,7 +130,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Log in to Quay
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        if: env.QUAY_USERNAME != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: docker/login-action@v4
         with:
           registry: quay.io
@@ -125,9 +156,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: |
-            ghcr.io/${{ github.repository_owner }}/${{ steps.repo_name.outputs.name }}/mediamanager
-            quay.io/${{ env.QUAY_ORG }}/mediamanager
+          images: ${{ steps.registries.outputs.images }}
           tags: |
             type=raw,value=latest,enable=${{ github.event_name == 'release' }}
             type=raw,value=${{ steps.version.outputs.version }},enable=${{ github.event_name != 'release' }}
@@ -161,7 +190,8 @@ jobs:
       contents: read
       packages: write
     env:
-      QUAY_ORG: ${{ secrets.QUAY_ORG }}
+      QUAY_ORG: ${{ secrets.QUAY_ORG || github.repository_owner }}
+      QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -169,6 +199,20 @@ jobs:
       - name: Set repository name to lowercase
         id: repo_name
         run: echo "name=$(echo '${{ github.event.repository.name }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_OUTPUT
+
+      - name: Determine target registries
+        id: registries
+        run: |
+          set -euo pipefail
+          IMAGES="ghcr.io/${{ github.repository_owner }}/${{ steps.repo_name.outputs.name }}/mediamanager"
+          if [[ -n "${QUAY_USERNAME}" ]]; then
+            IMAGES="${IMAGES}"$'\n'"quay.io/${QUAY_ORG}/mediamanager"
+          fi
+          {
+            echo 'images<<EOF'
+            echo "${IMAGES}"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -181,6 +225,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Log in to Quay
+        if: env.QUAY_USERNAME != ''
         uses: docker/login-action@v4
         with:
           registry: quay.io
@@ -206,9 +251,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: |
-            ghcr.io/${{ github.repository_owner }}/${{ steps.repo_name.outputs.name }}/mediamanager
-            quay.io/${{ env.QUAY_ORG }}/mediamanager
+          images: ${{ steps.registries.outputs.images }}
           tags: |
             type=raw,value=latest,enable=${{ github.event_name == 'release' }}
             type=raw,value=${{ steps.version.outputs.version }},enable=${{ github.event_name != 'release' }}
@@ -235,5 +278,6 @@ jobs:
           docker buildx imagetools inspect ghcr.io/${{ github.repository_owner }}/${{ steps.repo_name.outputs.name }}/mediamanager:${{ steps.version.outputs.version_no_v }}
 
       - name: Inspect image (Quay)
+        if: env.QUAY_USERNAME != ''
         run: |
           docker buildx imagetools inspect quay.io/${{ env.QUAY_ORG }}/mediamanager:${{ steps.version.outputs.version_no_v }}
