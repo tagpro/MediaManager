@@ -22,6 +22,7 @@ from media_manager.database import Base
 from media_manager.movies import models as movie_models
 from media_manager.movies.schemas import Movie as MovieSchema
 from media_manager.movies.schemas import MovieId
+from media_manager.notification import models as notification_models
 from media_manager.tv import models as tv_models
 from media_manager.tv.schemas import Episode as EpisodeSchema
 from media_manager.tv.schemas import EpisodeId, SeasonId, ShowId
@@ -31,7 +32,7 @@ from media_manager.tv.schemas import Show as ShowSchema
 # Importing the model modules is what registers their tables on ``Base.metadata``;
 # binding them here keeps the imports from looking unused. Note that the indexer
 # models are deliberately not imported: they use a PostgreSQL-only ARRAY column.
-_MODEL_MODULES = (movie_models, tv_models)
+_MODEL_MODULES = (movie_models, notification_models, tv_models)
 
 
 @pytest.fixture
